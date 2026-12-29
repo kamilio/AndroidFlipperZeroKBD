@@ -107,3 +107,23 @@ real-browser flows with mocked transport using Playwright Core and Chrome:
 `NODE_PATH=/path/to/node_modules node tests/desktop_ui.cjs` while the local app runs.
 It tests capture, Escape/release, masked paste/clear, modifier chords, and cancelling
 queued keys. No real passwords or keystrokes are used by these tests.
+
+Live validation on macOS 12.5 / Momentum API 87.1 (2026-12-29): the dedicated
+BLE profile passed three fresh connect/status/disconnect cycles, followed by an
+exact USB text comparison of all 95 printable ASCII characters in a native scratch
+window. The test checked focus before every tap and stopped on focus loss.
+The native app installer uses a fresh bundle replacement to avoid stale macOS
+code-signing pages after updates. Same-Mac USB detection probes on the first call
+and keeps physical capture disabled if the initial probe fails.
+
+The installed native app also completed pairing, connection, and acknowledged USB
+text input. On first launch, accept the separate macOS Bluetooth permission prompt;
+if initialization finishes before the prompt, click Connect again. The live smoke
+test is available as `.venv/bin/python tests/hardware_smoke.py --via-app` (or omit
+`--via-app` to test the CLI transport). It sends a fixed harmless sample into its
+own native window, requires the USB target to be this Mac, and stops on focus loss.
+Compile that window first with:
+
+```sh
+swiftc -module-cache-path dist/module-cache tests/HidTarget.swift -o dist/HidTarget -framework Cocoa
+```

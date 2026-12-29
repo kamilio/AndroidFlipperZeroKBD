@@ -2,6 +2,8 @@ import asyncio
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
 spec=importlib.util.spec_from_file_location('keyboard',Path(__file__).parents[1]/'desktop/agent_keyboard.py')
 k=importlib.util.module_from_spec(spec);spec.loader.exec_module(k)
 class Layout(unittest.TestCase):
@@ -14,6 +16,17 @@ class Layout(unittest.TestCase):
     def test_chord(self):
         self.assertEqual(k.chord('cmd+shift+v'),(10,25))
         with self.assertRaises(k.KeyboardError): k.chord('meta+unknown')
+class USBDetection(unittest.TestCase):
+    def test_first_probe_before_two_seconds(self):
+        with patch.object(k.sys,'platform','darwin'), patch.object(k.time,'monotonic',return_value=0.1), \
+             patch.object(k,'_local_usb_cache',(float('-inf'),True)), \
+             patch.object(k.subprocess,'run',return_value=SimpleNamespace(stdout=b'Agent Remote Keyboard')) as probe:
+            self.assertTrue(k.local_usb_target())
+            probe.assert_called_once()
+    def test_probe_failure_keeps_capture_disabled(self):
+        with patch.object(k.sys,'platform','darwin'), patch.object(k,'_local_usb_cache',(float('-inf'),True)), \
+             patch.object(k.subprocess,'run',side_effect=OSError):
+            self.assertTrue(k.local_usb_target())
 class Behavior(unittest.IsolatedAsyncioTestCase):
     async def test_validate_before_any_connection(self):
         remote=k.Remote()

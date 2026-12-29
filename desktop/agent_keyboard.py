@@ -16,14 +16,14 @@ SERVICE = '8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000'
 WRITE = '19ed82ae-ed21-4c9d-4145-228e62fe0000'
 NOTIFY = '19ed82ae-ed21-4c9d-4145-228e61fe0000'
 CONFIG = Path.home() / '.config/agent-remote-keyboard/device.json'
-_local_usb_cache = (0, False)
+_local_usb_cache = (float('-inf'), True)
 
 def local_usb_target():
     global _local_usb_cache
     if sys.platform != 'darwin': return False
     if time.monotonic() - _local_usb_cache[0] > 2:
         try:
-            result = subprocess.run(['ioreg','-r','-c','IOUSBHostDevice','-l'],capture_output=True,timeout=2)
+            result = subprocess.run(['/usr/sbin/ioreg','-r','-c','IOUSBHostDevice','-d','1','-l'],capture_output=True,timeout=2)
             _local_usb_cache = (time.monotonic(), b'Agent Remote Keyboard' in result.stdout)
         except (OSError, subprocess.TimeoutExpired): pass
     return _local_usb_cache[1]
@@ -42,6 +42,19 @@ PUNCT = dict(zip(PLAIN, [0x2d,0x2e,0x2f,0x30,0x31,0x33,0x34,0x35,0x36,0x37,0x38]
 
 class KeyboardError(Exception):
     pass
+
+def transport_error(error):
+    # Classify known setup errors without exposing arbitrary transport messages,
+    # which can include write payloads. The first macOS permission prompt can
+    # outlast CoreBluetooth initialization; reconnect after accepting it.
+    message = str(error)
+    if message == 'BLE is not authorized - check macOS privacy settings':
+        return 'Allow Agent Remote Keyboard in System Preferences → Security & Privacy → Bluetooth, then connect again.'
+    if message == 'Bluetooth device is turned off':
+        return 'Enable Bluetooth and accept any macOS Bluetooth permission prompt, then connect again.'
+    if type(error).__name__ == 'BleakDeviceNotFoundError':
+        return 'Flipper was not found. Keep it nearby with Agent Remote Keyboard open; disconnect other controllers.'
+    return 'Bluetooth operation failed. Check permissions, pairing, and the Flipper app.'
 
 def text_keys(text, allow_newlines=False):
     if len(text) > 8192:
@@ -266,10 +279,10 @@ async def serve(remote, port, open_browser):
             if action in ('key', 'tap', 'text'):
                 with contextlib.suppress(Exception): await remote.release()
             return web.json_response({'error':str(e)},status=400)
-        except Exception:
+        except Exception as e:
             # Transport exception details can contain payload bytes. Never log them.
             with contextlib.suppress(Exception): await remote.release()
-            return web.json_response({'error':'Bluetooth operation failed. Check permissions, pairing, and the Flipper app.'},status=503)
+            return web.json_response({'error':transport_error(e)},status=503)
         finally: data.clear()
     app=web.Application(middlewares=[guard],client_max_size=65536)
     app.router.add_get('/',index);app.router.add_post('/api',api)
@@ -327,5 +340,5 @@ def main():
     try: asyncio.run(run(args))
     except KeyboardInterrupt: pass
     except KeyboardError as e: parser.exit(1,'Error: '+str(e)+'\n')
-    except Exception: parser.exit(1,'Bluetooth/setup failed. Check macOS Bluetooth permission and pairing, then open Agent Remote Keyboard on Flipper.\n')
+    except Exception as e: parser.exit(1,transport_error(e)+'\n')
 if __name__ == '__main__':main()
