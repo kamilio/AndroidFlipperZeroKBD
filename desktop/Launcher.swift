@@ -118,6 +118,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var inFlight = false
     var jobs: [(String,[String:Any],Int,((Bool)->Void)?)] = []
     var held: [UInt16:Int] = [:]
+    // A local clipboard generation detects a new Mac copy without reading its text.
+    // A copy/cut sent by this app uses target-side paste until that generation changes.
+    var remoteCopyGeneration: Int?
+    var clipboardGeneration: Int { api.mock ? 0 : NSPasteboard.general.changeCount }
     var keyButtons: [NSButton] = []
     var ready: Bool { connected && usb && !fault }
     var padTitle: String {
@@ -201,7 +205,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let wasReady = ready
         connected = s["connected"] as? Bool ?? false; usb = s["usb"] as? Bool ?? false; localUSB = s["local_usb"] as? Bool ?? false
         fault = (s["paused"] as? Bool ?? false) || (s["fault"] as? Bool ?? false)
-        if wasReady && (!ready || localUSB) { release(disarm:true) }
+        if !connected { remoteCopyGeneration = nil }; if wasReady && (!ready || localUSB) { release(disarm:true) }
         update()
     }
     func update() {
@@ -254,7 +258,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.inFlight = false
             if job.2 == self.epoch {
                 switch result { case .success: job.3?(true)
-                case .failure(let e): self.release(disarm:true); self.message(e.localizedDescription,error:true); job.3?(false) }
+                case .failure(let e): self.remoteCopyGeneration = nil; self.release(disarm:true); self.message(e.localizedDescription,error:true); job.3?(false) }
             }
             self.pump()
         }
@@ -273,18 +277,37 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func command(_ event: NSEvent) {
         guard active && !typing && !event.isARepeat && !localShortcuts.contains(shortcutName(event)) else { return }
-        if event.keyCode == 9 { pasteClipboard(); return }
+        if event.keyCode == 9 {
+            if event.modifierFlags.contains(.option) { pasteMacClipboard() } else { pasteClipboard() }
+            return
+        }
+        if event.keyCode == 8 { copyTarget(); return }
+        if event.keyCode == 7 { remoteCopyGeneration = clipboardGeneration }
         let names: [UInt16:String] = [8:"c",7:"x",0:"a",6:"z",16:"y"]
         if let key = names[event.keyCode] { enqueue("tap",["chord":targetModifier+(event.modifierFlags.contains(.shift) ? "+shift" : "")+"+"+key]); return }
         if let code = hidCodes[event.keyCode] {
             enqueue("key",["key":Int(code),"mods":modifiers(event),"down":true]); enqueue("key",["key":Int(code),"mods":modifiers(event),"down":false])
         }
     }
-    @objc func copyTarget() { guard ready && !typing else { return }; enqueue("tap",["chord":targetModifier+"+c"]); message("Copy sent to the target. Its clipboard stays on that device.") }
+    @objc func copyTarget() {
+        guard ready && !typing else { return }
+        remoteCopyGeneration = clipboardGeneration
+        enqueue("tap",["chord":targetModifier+"+c"])
+        message("Copied on the target. ⌘V pastes there; a new copy on the Mac switches back.")
+    }
     @objc func pasteClipboard() {
         guard ready && !typing else { return }
+        if remoteCopyGeneration == clipboardGeneration {
+            enqueue("tap",["chord":targetModifier+"+v"])
+            message("Paste sent to the target clipboard.")
+        } else { pasteMacClipboard() }
+    }
+    func pasteMacClipboard() {
+        guard ready && !typing else { return }
+        remoteCopyGeneration = nil
         let text = api.mock ? "UI test sample" : NSPasteboard.general.string(forType:.string) ?? ""
         guard !text.isEmpty else { message("The clipboard has no text."); return }
+        guard text.count <= 8192 else { message("Paste is limited to 8192 characters at a time.",error:true); return }
         typing = true; held.removeAll(); update(); message("Pasting… Esc or Pause stops without retrying.")
         enqueue("release",[:]); enqueue("text",["text":text,"multiline":allowNewlines]) { success in
             self.typing = false; self.update(); if success { self.message("Pasted. No Enter was added.") }
@@ -317,7 +340,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let panel = NSWindow(contentRect:NSRect(x:0,y:0,width:530,height:340),styleMask:[.titled,.closable],backing:.buffered,defer:false); panel.title = "Keyboard Preferences"; panel.isReleasedWhenClosed = false; settingsWindow = panel
         let heading = NSTextField(labelWithString:"Keep these shortcuts on this Mac"); heading.font = .systemFont(ofSize:13,weight:.medium)
         shortcutField = NSTextField(string:localShortcuts.sorted().joined(separator:", ")); shortcutField.placeholderString = "cmd+tab, cmd+shift+tab, cmd+space, cmd+q"
-        let help = NSTextField(wrappingLabelWithString:"Comma-separated shortcuts. macOS may reserve system shortcuts even when removed. On-screen keys always go to the target."); help.textColor = .secondaryLabelColor; help.font = .systemFont(ofSize:11)
+        let help = NSTextField(wrappingLabelWithString:"Comma-separated shortcuts. macOS may reserve system shortcuts even when removed. ⌥⌘V always pastes from the Mac clipboard."); help.textColor = .secondaryLabelColor; help.font = .systemFont(ofSize:11)
         resumeCheck = NSButton(checkboxWithTitle:"Resume capture when I return to this app",target:nil,action:nil); resumeCheck.state = resumeOnFocus ? .on : .off
         newlineCheck = NSButton(checkboxWithTitle:"Allow pasted text to press Enter and Tab",target:nil,action:nil); newlineCheck.state = allowNewlines ? .on : .off
         targetPopup = NSPopUpButton(); targetPopup.addItems(withTitles:["Control — TV, Windows, Linux","Command — Mac"]); targetPopup.selectItem(at:targetModifier == "cmd" ? 1 : 0)
@@ -381,7 +404,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline:.now()+0.15) {
             check(self.api.mockCalls.contains { $0.0 == "tap" && $0.1["chord"] as? String == "ctrl+c" },"native Command-C routes to target")
             _ = self.window.performKeyEquivalent(with:event(9,"v",.command))
-            DispatchQueue.main.asyncAfter(deadline:.now()+0.2) {
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.1) {
+                check(self.api.mockCalls.contains { $0.0 == "tap" && $0.1["chord"] as? String == "ctrl+v" },"copy then paste stays on target")
+                self.remoteCopyGeneration = -1 // A new local clipboard generation.
+                _ = self.window.performKeyEquivalent(with:event(9,"v",.command))
+            }
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.3) {
                 check(self.api.mockCalls.contains { $0.0 == "text" && $0.1["text"] as? String == "UI test sample" },"native Command-V pastes inline")
                 self.pad.keyDown(with:event(53,"\u{1b}"))
                 check(!self.armed && !self.typing,"Escape stops an in-flight paste")
@@ -406,7 +434,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             view.cacheDisplay(in:view.bounds,to:rep)
                             if let data = rep.representation(using:.png,properties:[:]), let at = CommandLine.arguments.firstIndex(of:"--snapshot"), at+1 < CommandLine.arguments.count { try? data.write(to:URL(fileURLWithPath:CommandLine.arguments[at+1])) }
                         }
-                        print("PASS native auto-connect, capture, Cmd-Tab exclusion, Cmd-C/Cmd-V, Escape during paste, focus resume, preferences"); fflush(stdout); NSApp.terminate(nil)
+                        print("PASS native auto-connect, capture, Cmd-Tab exclusion, Cmd-C/Cmd-V clipboard routing, Escape during paste, focus resume, preferences"); fflush(stdout); NSApp.terminate(nil)
                     }
                 }
             }

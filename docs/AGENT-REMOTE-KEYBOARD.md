@@ -33,9 +33,12 @@ No firmware flash is necessary. Tested build target: Momentum API 87.1.
 3. The Mac app reconnects to the saved Flipper automatically. For the first pairing,
    use Devices → Scan nearby → Connect. Accept any macOS/Flipper pairing confirmation. The BLE name can be just `Onge0ri`; the scanner also recognizes
    Flipper's short advertising service IDs, not just the full GATT UUID.
-4. Click the capture area to type. **⌘V pastes the Mac clipboard directly**; there is
-   no separate paste field in the native app. **⌘C copies on the target**, mapping
-   to Ctrl+C for TV/Windows/Linux by default. Preferences switches that to Command
+4. Click the capture area to type. **⌘V pastes inline**, without a separate field.
+   **⌘C copies on the target**, mapping
+   to Ctrl+C for TV/Windows/Linux by default. The following ⌘V sends Paste to the
+   target. If the Mac clipboard has changed since that copy, ⌘V types the Mac
+   clipboard instead. **⌥⌘V always types the Mac clipboard**. This tracks the Mac
+   clipboard generation, without reading back the target clipboard. Preferences switches that to Command
    for Mac targets, and configures the other editing shortcuts (⌘X/⌘A/⌘Z/⌘Y).
 5. **⌘Tab stays on the Mac by default.** Preferences stores a comma-separated list
    of local shortcuts (default: Cmd+Tab, Cmd+Shift+Tab, Cmd+Space, Cmd+Q). macOS may

@@ -42,8 +42,10 @@ commands or sending credentials to a new destination.
 - `open -a "$HOME/Applications/Agent Remote Keyboard.app"` opens the native UI;
   `agent-remote-keyboard app` opens the native app too; `app --browser` opens the
   optional legacy browser controller. The native app reconnects automatically.
-  Click its capture area to begin. Cmd+V types the Mac clipboard directly; Cmd+C
-  sends Copy to the target (Control by default, configurable for Mac targets).
+  Click its capture area to begin. Cmd+C sends Copy to the target (Control by
+  default, configurable for Mac targets). The next Cmd+V pastes on that target;
+  a newer copy on the Mac switches Cmd+V back to typing the Mac clipboard.
+  Option+Cmd+V always types the Mac clipboard. No target clipboard is read back.
   Preferences configures local shortcuts; Cmd+Tab stays on the Mac by default.
   App switching releases keys and suspends capture; returning resumes by default.
   Escape explicitly pauses capture or stops a paste. It is disabled when the
