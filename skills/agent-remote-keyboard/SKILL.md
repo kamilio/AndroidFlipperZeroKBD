@@ -52,6 +52,14 @@ commands or sending credentials to a new destination.
   bridge USB target is this same Mac, preventing a keyboard feedback loop.
 
 The native app never displays clipboard contents and stores no password history.
-Only keyboard preferences and the paired device ID persist. Copy on the target affects its own
+Keyboard preferences, the paired device ID, and redacted activity metadata persist. Copy on the target affects its own
 clipboard; HID cannot read that clipboard back to this Mac. Acknowledgements mean
 USB report acceptance, not that a particular application or field received it.
+
+Use `agent-remote-keyboard logs -f` to watch CLI and app activity without taking
+Bluetooth ownership. `logs --json -f` gives structured records with process/session
+IDs; `logs -n 100` shows recent history and `logs --path` prints the path. Logs
+rotate automatically. Events show command outcomes, connection/USB status, coarse
+typing progress, and releases; never log typed/clipboard text or individual keys.
+A failed typing command may have sent part of its text; logs are not evidence that
+a retry is safe. Inspect the target and recover within the user's task scope.

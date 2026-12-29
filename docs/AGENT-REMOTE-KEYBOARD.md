@@ -55,7 +55,7 @@ may be intercepted by macOS; use on-screen modifiers to send those chords.
 Clipboard contents are never displayed or saved by the native app; unsupported characters reject the entire text
 before typing. Target layout must be **US**, with Caps Lock off, for text/password paste. Enter/Tab need
 explicit multiline enablement; no Enter is appended. Clipboard text remains in
-memory only, with no history or payload logging. Only keyboard preferences and the paired device ID are saved.
+memory only, with no history or payload logging. Keyboard preferences, the paired device ID, and redacted activity metadata are saved.
 Copy on the target updates its own clipboard: USB HID cannot read it back to Mac.
 
 ## CLI
@@ -85,6 +85,32 @@ not a claim that the device is currently nearby.
 The controller checks the fork's status handshake before typing. Commands are
 acknowledged and never automatically replayed after a timeout: part may have arrived.
 The acknowledgement confirms USB report acceptance, not the destination text field.
+
+## Live activity log
+
+```sh
+agent-remote-keyboard logs -f           # recent activity, then follow live
+agent-remote-keyboard logs -n 100       # recent entries only
+agent-remote-keyboard logs -f --json    # structured events for agent tooling
+agent-remote-keyboard logs --path      # path for tail -F or other tools
+```
+
+Both the standalone CLI and native app service append to this log. Viewing it
+never connects to Bluetooth or interrupts the current controller. Entries cover
+command lifecycle, connection stages/failures, changes in USB/paused/fault status,
+coarse typing progress, key release, and keyboard activity (at most once per five
+seconds). Normal status polling is quiet unless the state changes.
+
+The logger accepts only known event names and allowlisted metadata. It never
+records typed text, clipboard contents, individual keys/keycodes/modifiers, command
+arguments, tokens, or raw exception messages. Error reasons use fixed categories.
+JSON records include a process ID and session ID to distinguish concurrent agents.
+
+On this Mac, the file is `~/Library/Logs/AgentRemoteKeyboard/activity.jsonl`.
+It rotates at 2 MiB with three backups (up to about 8 MiB total); `logs -f` follows
+rotation automatically. The directory is private (0700), files are 0600, and CLI
+and app writers share a file lock. Log failures do not interrupt keyboard work.
+`AGENT_KEYBOARD_LOG_DIR` overrides the directory for isolated tests or custom setups.
 
 ## Flipper controls and fixes
 

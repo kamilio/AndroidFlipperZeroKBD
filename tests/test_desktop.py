@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 import tempfile
+import sys
+sys.path.insert(0,str(Path(__file__).parents[1]/'desktop'))
 spec=importlib.util.spec_from_file_location('keyboard',Path(__file__).parents[1]/'desktop/agent_keyboard.py')
 k=importlib.util.module_from_spec(spec);spec.loader.exec_module(k)
 class Layout(unittest.TestCase):
@@ -39,6 +41,8 @@ class USBDetection(unittest.TestCase):
              patch.object(k.subprocess,'run',side_effect=OSError):
             self.assertTrue(k.local_usb_target())
 class Behavior(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        patched=patch.object(k,'record');patched.start();self.addCleanup(patched.stop)
     async def test_validate_before_any_connection(self):
         remote=k.Remote()
         called=[]
