@@ -1,0 +1,109 @@
+# Agent Remote Keyboard (kamilio fork)
+
+This fork adds a Mac app, a CLI, an agent skill, and reviewed Flipper input handling.
+The original Android app still uses the same keyboard/mouse frames. Android and Mac
+cannot control a single BLE connection simultaneously.
+
+## Install and open
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -r desktop/requirements.txt
+python3 desktop/build_macos.py --install
+open -a "$HOME/Applications/Agent Remote Keyboard.app"
+```
+
+The native window uses a local Python service on `127.0.0.1:8767` and a nonpersistent
+WebKit store. Keep this checkout and its `.venv` in place. The installer places the
+app in `~/Applications`, the CLI in `~/.local/bin`, and the skill in
+`~/.codex/skills/agent-remote-keyboard`. Re-run it after moving the checkout.
+
+Build the FAP with `make flipper-build FIRMWARE_DIR=/path/to/momentum` after
+`make flipper-link`. Copy the built FAP to `/ext/apps/Bluetooth/agent_remote_keyboard.fap`.
+No firmware flash is necessary. Tested build target: Momentum API 87.1.
+
+## Pair and use
+
+1. Open **Bluetooth → Agent Remote Keyboard** on the Flipper. This build advertises
+   the normal device name with **-agent-kb** appended, e.g. **Onge0ri-agent-kb**.
+   This changes Bluetooth only while the app runs; the default Flipper name is
+   restored on exit. USB stays **Agent Remote Keyboard**. macOS may cache the
+   old Bluetooth name; the CLI prefers the current advertisement name.
+2. Connect the Flipper USB cable to the target computer.
+3. Use Find Flipper / Connect in the Mac app. Accept any macOS/Flipper pairing
+   confirmation. The BLE name can be just `Onge0ri`; the scanner also recognizes
+   Flipper's short advertising service IDs, not just the full GATT UUID.
+4. Use explicit physical capture, on-screen keys, or the masked paste field.
+
+Physical capture disables itself when the USB bridge is connected to this same
+Mac, preventing a feedback loop. Move the USB cable to the target computer to use
+it. Escape, focus loss, Stop, and disconnect release held keys. Mac system shortcuts
+may be intercepted by macOS; use on-screen modifiers to send those chords.
+
+The paste field clears when sent; unsupported characters reject the entire text
+before typing. Target layout must be **US**, with Caps Lock off, for text/password paste. Enter/Tab need
+explicit multiline enablement; no Enter is appended. Clipboard text remains in
+memory only, with no history, payload logging, or persistent browser storage.
+Copy on the target updates its own clipboard: USB HID cannot read it back to Mac.
+
+## CLI
+
+```sh
+agent-remote-keyboard scan
+agent-remote-keyboard --device DEVICE_UUID pair
+agent-remote-keyboard status
+agent-remote-keyboard key cmd+a
+agent-remote-keyboard type --text 'Hello from the Mac'
+agent-remote-keyboard paste             # type local clipboard; never prints it
+agent-remote-keyboard type              # stdin; suitable for secret-provider pipes
+agent-remote-keyboard release
+agent-remote-keyboard doctor
+agent-remote-keyboard app               # browser UI alternative
+```
+
+Use `~/.local/bin/agent-remote-keyboard` if that directory is not on PATH. The device
+ID is saved at `~/.config/agent-remote-keyboard/device.json`; it contains no passwords.
+Disconnect the Mac app before using the standalone CLI: BLE accepts one controller
+at a time. On macOS, encrypted characteristic access triggers OS bonding automatically.
+The controller checks the fork's status handshake before typing. Commands are
+acknowledged and never automatically replayed after a timeout: part may have arrived.
+The acknowledgement confirms USB report acceptance, not the destination text field.
+
+## Flipper controls and fixes
+
+- OK pauses/resumes; Left releases keys; Up toggles backlight; Back exits.
+- A dedicated BLE profile owns the authenticated Serial service. Firmware RPC
+  cannot take over its callback during pairing/reconnect; existing bonds remain valid.
+- BLE disconnect clears queued input and requests a main-thread release.
+- Queue overflow clears the queue, releases keys, and pauses until OK.
+- Duplicate presses do not consume extra HID slots; shared modifiers remain held
+  until their last key is released. Six-key rollover is enforced.
+- Malformed frames and mouse masks are rejected. Parser fragments reset on disconnect.
+- BLE callbacks only queue work; buffer notifications and USB operations run on the
+  main thread, avoiding serial callback lock inversion.
+- Input goes through the active viewport rather than intercepting pairing-dialog
+  buttons globally. USB startup failures remain visible. Exit restores USB mode.
+- UI refresh is capped at 10 Hz and shows actionable connection status rather than
+  replacing it with raw keycodes. No typed payload is logged or displayed.
+
+Protocol extensions (all retain the six-byte `FB 4B 03` framing):
+
+| Direction | Event | Byte 4 | Byte 5 |
+|---|---|---|---|
+| Client → Flipper | `70` status | 0 | 0 |
+| Flipper → client | `80` status | bit flags | protocol version 1 |
+| Client → Flipper | `7F` release | 0 | 0 |
+| Flipper → client | `81` ack | original event | result |
+
+Status flags: USB=1, BLE=2, paused=4, fault=8. Results: 0 accepted, 1 disconnected,
+2 paused, 3 USB failure. Status requests may be retried; HID input must not be
+retried blindly. The Android client can ignore these response extensions.
+
+## Verification
+
+`sh tests/run.sh` runs the production parser/USB code with ASan/UBSan, lifecycle
+callback checks, and Python layout/transaction tests. `tests/desktop_ui.cjs` runs
+real-browser flows with mocked transport using Playwright Core and Chrome:
+`NODE_PATH=/path/to/node_modules node tests/desktop_ui.cjs` while the local app runs.
+It tests capture, Escape/release, masked paste/clear, modifier chords, and cancelling
+queued keys. No real passwords or keystrokes are used by these tests.

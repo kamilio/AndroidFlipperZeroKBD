@@ -1,370 +1,224 @@
 #include "android_keyboard_bridge.h"
-
 #include <string.h>
-
 #include <furi_hal_bt.h>
 #include <profiles/serial_profile.h>
-
+#include <gap.h>
+#include <services/serial_service.h>
+#include <services/dev_info_service.h>
+#include <services/battery_service.h>
 #include "usb_hid_bridge.h"
 #include "screenshot.h"
 
-#define AKB_SERIAL_BUFFER_SIZE 128
-#define AKB_HID_QUEUE_SIZE     64
-/** Hold gap so the host sees press before release when both arrive back-to-back. */
-#define AKB_HID_EVENT_GAP_MS   25
+#define SERIAL_BUFFER 128
+#define QUEUE_SIZE 64
 
-static uint16_t akb_serial_callback(SerialServiceEvent event, void* context);
-static void akb_claim_serial_rx(AndroidKeyboardBridge* app);
-
-static void akb_set_backlight_forced(AndroidKeyboardBridge* app, bool forced) {
-    if(forced == app->backlight_forced) {
-        return;
-    }
-    app->backlight_forced = forced;
-    if(forced) {
-        notification_message(app->notifications, &sequence_display_backlight_enforce_on);
-    } else {
-        notification_message(app->notifications, &sequence_display_backlight_enforce_auto);
-    }
+// Reuse the authenticated Serial GATT service, but own the profile. The normal
+// Serial profile starts firmware RPC on every connection and steals callbacks.
+// A distinct profile identity prevents that race while retaining existing bonds.
+static void agent_gap_config(GapConfig* config,FuriHalBleProfileParams params) {
+    ble_profile_serial->get_gap_config(config,params);
+    const char* suffix="-agent-kb";
+    size_t limit=sizeof(config->adv_name)-strlen(suffix)-1;
+    config->adv_name[limit]='\0';
+    strlcat(config->adv_name,suffix,sizeof(config->adv_name));
 }
 
-/**
- * Hardware button events from the input service (GPIO IRQ → debounce → pubsub).
- * Independent of ViewPort / GUI focus / main-loop HID delays.
- */
-static void akb_input_events_callback(const void* value, void* context) {
-    AndroidKeyboardBridge* app = context;
-    const InputEvent* event = value;
 
-    if(event->key == InputKeyBack &&
-       (event->type == InputTypeShort || event->type == InputTypeLong ||
-        event->type == InputTypePress)) {
-        app->exit_requested = true;
-        return;
-    }
+typedef struct {
+    FuriHalBleProfileBase base;
+    BleServiceDevInfo* info;
+    BleServiceBattery* battery;
+    BleServiceSerial* serial;
+} AgentProfile;
+static const FuriHalBleProfileTemplate agent_profile;
+static uint16_t serial_callback(SerialServiceEvent event,void* ctx);
 
-    // Short only: Press+Short would double-toggle on one physical click.
-    if(event->key == InputKeyUp && event->type == InputTypeShort) {
-        akb_set_backlight_forced(app, !app->backlight_forced);
-        return;
-    }
-
-#ifdef AKB_SCREENSHOT
-    if(event->key == InputKeyDown && event->type == InputTypeShort) {
-        akb_screenshot_on_down_short(app);
-    }
-#endif
+static FuriHalBleProfileBase* agent_profile_start(FuriHalBleProfileParams params) {
+    AndroidKeyboardBridge* a=params;
+    AgentProfile* profile=calloc(1,sizeof(*profile));
+    profile->base.config=&agent_profile;
+    profile->info=ble_svc_dev_info_start();
+    profile->battery=ble_svc_battery_start(true);
+    profile->serial=ble_svc_serial_start();
+    a->serial=profile->serial;
+    ble_svc_serial_set_callbacks(profile->serial,SERIAL_BUFFER,serial_callback,a);
+    ble_svc_serial_set_rpc_active(profile->serial,true);
+    return &profile->base;
 }
+static void agent_profile_stop(FuriHalBleProfileBase* base) {
+    furi_check(base && base->config==&agent_profile);
+    AgentProfile* profile=(AgentProfile*)base;
+    ble_svc_serial_set_callbacks(profile->serial,0,NULL,NULL);
+    ble_svc_serial_stop(profile->serial);
+    ble_svc_battery_stop(profile->battery);
+    ble_svc_dev_info_stop(profile->info);
+    free(profile);
+}
+static const FuriHalBleProfileTemplate agent_profile={
+    .start=agent_profile_start,.stop=agent_profile_stop,.get_gap_config=agent_gap_config,
+};
 
-static void akb_draw_callback(Canvas* canvas, void* ctx) {
-    AndroidKeyboardBridge* app = ctx;
-    furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
-
+static void lock(AndroidKeyboardBridge* a) { furi_check(furi_mutex_acquire(a->mutex,FuriWaitForever)==FuriStatusOk); }
+static void unlock(AndroidKeyboardBridge* a) { furi_mutex_release(a->mutex); }
+static void reset_input(AndroidKeyboardBridge* a) {
+    furi_message_queue_reset(a->hid_queue);
+    akb_protocol_init(&a->parser,a->hid_queue);
+    a->release_pending=true;
+}
+static void input_callback(InputEvent* e,void* ctx) {
+    AndroidKeyboardBridge* a=ctx;
+    if(e->type!=InputTypeShort) return;
+    if(e->key==InputKeyBack) atomic_store(&a->exit_requested,true);
+    else if(e->key==InputKeyUp) atomic_store(&a->toggle_light,true);
+    else if(e->key==InputKeyOk) {
+        lock(a);a->paused=!a->paused;a->faults=0;reset_input(a);unlock(a);
+    } else if(e->key==InputKeyLeft) {
+        lock(a);reset_input(a);unlock(a);
+    }
+    if(e->key==InputKeyDown) akb_screenshot_on_down_short(a);
+}
+static void draw_callback(Canvas* canvas,void* ctx) {
+    AndroidKeyboardBridge* a=ctx;
+    lock(a);
     canvas_clear(canvas);
-    canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(canvas, 64, 2, AlignCenter, AlignTop, "Android KB Bridge");
-
-    canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str(canvas, 2, 18, app->status_line);
-    canvas_draw_str(canvas, 2, 30, app->usb_connected ? "USB: connected" : "USB: waiting");
-    canvas_draw_str(
-        canvas,
-        2,
-        42,
-        app->ble_phone_connected ? "Phone: connected" : "Phone: waiting");
-
-    char counter[32];
-    snprintf(
-        counter,
-        sizeof(counter),
-        "Frames:%lu HID:%lu",
-        (unsigned long)app->frames_received,
-        (unsigned long)app->hid_applied);
-    canvas_draw_str(canvas, 2, 54, counter);
-#ifdef AKB_SCREENSHOT
-    canvas_draw_str(
-        canvas,
-        2,
-        62,
-        app->backlight_forced ? "Up=light* Dn3=shot Back" : "Up=light Dn3=shot Back");
-#else
-    canvas_draw_str(
-        canvas,
-        2,
-        62,
-        app->backlight_forced ? "Up=light* Back=exit" : "Up=light  Back=exit");
-#endif
-    furi_mutex_release(app->mutex);
+    canvas_set_font(canvas,FontPrimary);
+    canvas_draw_str_aligned(canvas,64,1,AlignCenter,AlignTop,"Agent Keyboard");
+    canvas_set_font(canvas,FontSecondary);
+    const char* state=a->faults ? "Input stopped: OK to resume" : a->paused ? "Paused: OK to resume" :
+        !a->ble_active ? "Enable Bluetooth in Settings" : !a->usb_connected ? "Connect USB to target" :
+        !a->ble_phone_connected ? "Connect from Mac / phone" : "Ready to type";
+    canvas_draw_str(canvas,2,22,state);
+    canvas_draw_str(canvas,2,34,a->usb_connected ? "USB: connected" : "USB: waiting for host");
+    canvas_draw_str(canvas,2,46,a->ble_phone_connected ? "Bluetooth: connected" : "Bluetooth: waiting");
+    canvas_draw_str(canvas,2,62,"OK Pause  Up Light  Back Exit");
+    unlock(a);
 }
-
-static void akb_apply_hid_cmd(AndroidKeyboardBridge* app, const AkbHidCmd* cmd) {
-    switch(cmd->type) {
-    case AkbHidCmdKeyDown:
-        usb_hid_key_down(cmd->mods, cmd->keycode);
-        break;
-    case AkbHidCmdKeyUp:
-        usb_hid_key_up(cmd->mods, cmd->keycode);
-        break;
-    case AkbHidCmdMouseMove:
-        usb_hid_mouse_move(cmd->dx, cmd->dy);
-        break;
-    case AkbHidCmdMouseButtonDown:
-        usb_hid_mouse_button_down(cmd->mouse_button);
-        break;
-    case AkbHidCmdMouseButtonUp:
-        usb_hid_mouse_button_up(cmd->mouse_button);
-        break;
-    case AkbHidCmdMouseScroll:
-        usb_hid_mouse_scroll(cmd->scroll);
-        break;
-    case AkbHidCmdPanic:
-        usb_hid_panic_release();
-        break;
+static uint16_t serial_callback(SerialServiceEvent event,void* ctx) {
+    AndroidKeyboardBridge* a=ctx;
+    if(event.event==SerialServiceEventTypeDataReceived) {
+        // Serial holds its own buffer mutex. Only queue work here; no BLE TX,
+        // notification or USB operations until the main thread releases this lock.
+        lock(a);
+        a->ble_need_buffer_notify=true;
+        a->frames_received+=akb_protocol_feed(&a->parser,event.data.buffer,event.data.size);
+        if(a->parser.status_requested) {a->status_pending=true;a->parser.status_requested=false;}
+        if(a->parser.release_requested) {
+            a->release_pending=true;
+            a->release_ack_pending=!a->parser.overflow;
+            a->parser.release_requested=false;
+        }
+        if(a->parser.overflow) {a->paused=true;a->faults++;}
+        unlock(a);
     }
-
-    furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
-    app->hid_applied++;
-    if(cmd->type == AkbHidCmdKeyDown) {
-        snprintf(
-            app->status_line,
-            sizeof(app->status_line),
-            "HID down key=%02X",
-            cmd->keycode);
-    } else if(cmd->type == AkbHidCmdKeyUp) {
-        snprintf(
-            app->status_line,
-            sizeof(app->status_line),
-            "HID up key=%02X",
-            cmd->keycode);
-    } else if(cmd->type == AkbHidCmdMouseMove) {
-        snprintf(app->status_line, sizeof(app->status_line), "Mouse %+d,%+d", cmd->dx, cmd->dy);
-    } else if(
-        cmd->type == AkbHidCmdMouseButtonDown || cmd->type == AkbHidCmdMouseButtonUp) {
-        snprintf(
-            app->status_line,
-            sizeof(app->status_line),
-            "Mouse btn %02X",
-            cmd->mouse_button);
-    } else if(cmd->type == AkbHidCmdMouseScroll) {
-        snprintf(app->status_line, sizeof(app->status_line), "Scroll %+d", cmd->scroll);
-    }
-    furi_mutex_release(app->mutex);
+    return SERIAL_BUFFER;
 }
-
-static AndroidKeyboardBridge* akb_alloc(void) {
-    AndroidKeyboardBridge* app = malloc(sizeof(AndroidKeyboardBridge));
-    furi_check(app);
-    memset(app, 0, sizeof(AndroidKeyboardBridge));
-
-    app->mutex = furi_mutex_alloc(FuriMutexTypeNormal);
-    app->hid_queue = furi_message_queue_alloc(AKB_HID_QUEUE_SIZE, sizeof(AkbHidCmd));
-    app->bt = furi_record_open(RECORD_BT);
-    app->profile = NULL;
-    app->gui = furi_record_open(RECORD_GUI);
-    app->notifications = furi_record_open(RECORD_NOTIFICATION);
-
-    // Subscribe to raw input pubsub (same path as GPIO button IRQs after debounce).
-    app->input_events = furi_record_open(RECORD_INPUT_EVENTS);
-    app->exit_requested = false;
-    app->backlight_forced = false;
-    app->input_subscription =
-        furi_pubsub_subscribe(app->input_events, akb_input_events_callback, app);
-
-    app->view_port = view_port_alloc();
-    view_port_draw_callback_set(app->view_port, akb_draw_callback, app);
-    gui_add_view_port(app->gui, app->view_port, GuiLayerFullscreen);
-    view_port_enabled_set(app->view_port, true);
-
-    akb_protocol_init(&app->parser, app->hid_queue);
-    app->ble_active = false;
-    app->ble_phone_connected = false;
-    app->ble_need_buffer_notify = false;
-    app->reclaim_ticks = 0;
-    app->usb_connected = false;
-    app->frames_received = 0;
-    app->hid_applied = 0;
-    snprintf(app->status_line, sizeof(app->status_line), "Starting...");
-
-    akb_screenshot_init(app);
-
-    return app;
+static void status_callback(BtStatus status,void* ctx) {
+    AndroidKeyboardBridge* a=ctx;
+    lock(a);
+    a->ble_phone_connected=status==BtStatusConnected;
+    if(!a->ble_phone_connected) reset_input(a);
+    unlock(a);
 }
-
-static void akb_free(AndroidKeyboardBridge* app) {
-    // Restore normal backlight timeout if we locked it on.
-    akb_set_backlight_forced(app, false);
-
-    akb_screenshot_free(app);
-
-    view_port_enabled_set(app->view_port, false);
-    gui_remove_view_port(app->gui, app->view_port);
-    view_port_free(app->view_port);
-
-    furi_pubsub_unsubscribe(app->input_events, app->input_subscription);
-    furi_record_close(RECORD_INPUT_EVENTS);
-
-    furi_record_close(RECORD_NOTIFICATION);
-    furi_record_close(RECORD_GUI);
-    furi_record_close(RECORD_BT);
-
-    furi_mutex_free(app->mutex);
-    furi_message_queue_free(app->hid_queue);
-    free(app);
+static void reply(AndroidKeyboardBridge* a,uint8_t event,uint8_t first,uint8_t second) {
+    uint8_t data[]={0xFB,0x4B,3,event,first,second};
+    if(a->serial) ble_svc_serial_update_tx(a->serial,data,sizeof(data));
 }
-
-static void akb_claim_serial_rx(AndroidKeyboardBridge* app) {
-    if(!app->profile) {
-        return;
+static bool apply(const AkbHidCmd* c) {
+    switch(c->type) {
+    case AkbHidCmdKeyDown:return usb_hid_key_down(c->mods,c->keycode);
+    case AkbHidCmdKeyUp:return usb_hid_key_up(c->mods,c->keycode);
+    case AkbHidCmdMouseMove:return usb_hid_mouse_move(c->dx,c->dy);
+    case AkbHidCmdMouseButtonDown:return usb_hid_mouse_button_down(c->mouse_button);
+    case AkbHidCmdMouseButtonUp:return usb_hid_mouse_button_up(c->mouse_button);
+    case AkbHidCmdMouseScroll:return usb_hid_mouse_scroll(c->scroll);
+    case AkbHidCmdPanic:usb_hid_panic_release();return true;
     }
-
-    ble_profile_serial_set_event_callback(
-        app->profile, AKB_SERIAL_BUFFER_SIZE, akb_serial_callback, app);
-    ble_profile_serial_set_rpc_active(app->profile, true);
-    ble_profile_serial_notify_buffer_is_empty(app->profile);
+    return false;
 }
-
-static uint16_t akb_serial_callback(SerialServiceEvent event, void* context) {
-    AndroidKeyboardBridge* app = context;
-
-    if(event.event == SerialServiceEventTypeDataReceived) {
-        // IMPORTANT: serial service already holds buff_size_mtx around this
-        // callback. Do NOT call ble_profile_serial_notify_buffer_is_empty here —
-        // that re-acquires the same mutex and deadlocks after the first packet.
-        furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
-        app->ble_phone_connected = true;
-        app->ble_need_buffer_notify = true;
-        app->frames_received += akb_protocol_feed(&app->parser, event.data.buffer, event.data.size);
-        snprintf(app->status_line, sizeof(app->status_line), "Last RX: %u bytes", event.data.size);
-        furi_mutex_release(app->mutex);
-    }
-
-    return AKB_SERIAL_BUFFER_SIZE;
-}
-
-static void akb_bt_status_changed(BtStatus status, void* context) {
-    AndroidKeyboardBridge* app = context;
-
-    if(status == BtStatusConnected) {
-        akb_claim_serial_rx(app);
-        app->reclaim_ticks = 20;
-    }
-
-    furi_check(furi_mutex_acquire(app->mutex, FuriWaitForever) == FuriStatusOk);
-    if(status == BtStatusConnected) {
-        app->ble_phone_connected = true;
-        snprintf(app->status_line, sizeof(app->status_line), "Phone linked — type now");
-    } else if(status == BtStatusAdvertising) {
-        app->ble_phone_connected = false;
-        snprintf(app->status_line, sizeof(app->status_line), "Waiting for phone...");
-    } else {
-        app->ble_phone_connected = false;
-        snprintf(app->status_line, sizeof(app->status_line), "BLE status: %d", (int)status);
-    }
-    furi_mutex_release(app->mutex);
-    view_port_update(app->view_port);
-}
-
-static void akb_start_ble(AndroidKeyboardBridge* app) {
-    if(!furi_hal_bt_is_active()) {
-        snprintf(app->status_line, sizeof(app->status_line), "Enable Bluetooth");
-        return;
-    }
-
-    bt_set_status_changed_callback(app->bt, akb_bt_status_changed, app);
-
-    bt_disconnect(app->bt);
-    furi_delay_ms(200);
-
-    app->profile = bt_profile_start(app->bt, ble_profile_serial, NULL);
-    if(!app->profile) {
-        snprintf(app->status_line, sizeof(app->status_line), "BLE profile failed");
-        return;
-    }
-
-    akb_claim_serial_rx(app);
-    furi_hal_bt_start_advertising();
-    app->ble_active = true;
-    app->ble_phone_connected = false;
-    snprintf(app->status_line, sizeof(app->status_line), "Waiting for phone...");
-}
-
-static void akb_stop_ble(AndroidKeyboardBridge* app) {
-    bt_set_status_changed_callback(app->bt, NULL, NULL);
-    if(app->profile) {
-        ble_profile_serial_set_rpc_active(app->profile, false);
-        ble_profile_serial_set_event_callback(app->profile, 0, NULL, NULL);
-        // Drop the phone link before restoring the default profile — otherwise
-        // restore can sit in GAP teardown for a long time while still bonded/active.
-        bt_disconnect(app->bt);
-        bt_profile_restore_default(app->bt);
-        app->profile = NULL;
-    }
-    app->ble_active = false;
-    app->ble_phone_connected = false;
-}
-
 int32_t android_keyboard_bridge_app(void* p) {
     UNUSED(p);
-
-    AndroidKeyboardBridge* app = akb_alloc();
-
-    usb_hid_bridge_start();
-    akb_start_ble(app);
-    view_port_update(app->view_port);
-
-    AkbHidCmd hid_cmd;
-    while(!app->exit_requested) {
-        const bool usb_now = usb_hid_bridge_is_usb_connected();
-        app->usb_connected = usb_now;
-
-        if(app->reclaim_ticks > 0) {
-            akb_claim_serial_rx(app);
-            app->reclaim_ticks--;
+    AndroidKeyboardBridge* a=calloc(1,sizeof(*a));
+    a->mutex=furi_mutex_alloc(FuriMutexTypeNormal);
+    a->hid_queue=furi_message_queue_alloc(QUEUE_SIZE,sizeof(AkbHidCmd));
+    atomic_init(&a->exit_requested,false);
+    atomic_init(&a->backlight_forced,false);
+    atomic_init(&a->toggle_light,false);
+    akb_protocol_init(&a->parser,a->hid_queue);
+    a->bt=furi_record_open(RECORD_BT);
+    a->gui=furi_record_open(RECORD_GUI);
+    a->notifications=furi_record_open(RECORD_NOTIFICATION);
+    a->view_port=view_port_alloc();
+    view_port_draw_callback_set(a->view_port,draw_callback,a);
+    view_port_input_callback_set(a->view_port,input_callback,a);
+    gui_add_view_port(a->gui,a->view_port,GuiLayerFullscreen);
+    akb_screenshot_init(a);
+    bool usb_started=usb_hid_bridge_start();
+    if(!usb_started) {a->paused=true;a->faults=1;}
+    if(furi_hal_bt_is_gatt_gap_supported()) {
+        bt_disconnect(a->bt);
+        furi_delay_ms(200);
+        bt_set_status_changed_callback(a->bt,status_callback,a);
+        a->profile=bt_profile_start(a->bt,&agent_profile,a);
+        if(a->profile) {
+            lock(a);a->ble_active=true;unlock(a);
+            furi_hal_bt_start_advertising();
         }
-
-        if(app->ble_need_buffer_notify && app->profile) {
-            app->ble_need_buffer_notify = false;
-            ble_profile_serial_notify_buffer_is_empty(app->profile);
-        }
-
-        akb_screenshot_poll(app);
-
-        if(app->exit_requested) {
-            break;
-        }
-
-        // No USB host: drain RX queue (do not apply HID) so Back teardown stays snappy.
-        // Exit is Back-only — cable unplug must not leave the app.
-        if(!usb_now) {
-            while(furi_message_queue_get(app->hid_queue, &hid_cmd, 0) == FuriStatusOk) {
-            }
-            furi_delay_ms(5);
-            view_port_update(app->view_port);
-            continue;
-        }
-
-        if(furi_message_queue_get(app->hid_queue, &hid_cmd, 0) == FuriStatusOk) {
-            const bool needs_gap = (hid_cmd.type == AkbHidCmdKeyDown ||
-                                    hid_cmd.type == AkbHidCmdKeyUp);
-            akb_apply_hid_cmd(app, &hid_cmd);
-            if(needs_gap) {
-                for(uint8_t i = 0; i < AKB_HID_EVENT_GAP_MS && !app->exit_requested; i++) {
-                    furi_delay_ms(1);
-                }
-            }
-        } else {
-            furi_delay_ms(5);
-        }
-
-        view_port_update(app->view_port);
     }
-
-    // Drop queued frames before teardown so BLE RX cannot keep us busy.
-    while(furi_message_queue_get(app->hid_queue, &hid_cmd, 0) == FuriStatusOk) {
+    uint32_t last_draw=0;
+    while(!atomic_load(&a->exit_requested)) {
+        bool usb=usb_hid_bridge_is_usb_connected();
+        lock(a);
+        if(a->usb_connected && !usb) reset_input(a);
+        a->usb_connected=usb;
+        bool release=a->release_pending;
+        bool release_ack=a->release_ack_pending;
+        a->release_pending=a->release_ack_pending=false;
+        if(release) {a->parser.overflow=false;a->parser.length=0;}
+        bool notify=a->ble_need_buffer_notify;a->ble_need_buffer_notify=false;
+        bool status=a->status_pending;a->status_pending=false;
+        bool connected=a->ble_phone_connected,paused=a->paused;
+        uint8_t flags=(usb?1:0)|(connected?2:0)|(paused?4:0)|(a->faults?8:0);
+        uint32_t now=furi_get_tick();
+        AkbHidCmd cmd;
+        bool have_cmd=!release && furi_message_queue_get(a->hid_queue,&cmd,0)==FuriStatusOk;
+        unlock(a);
+        if(notify && a->serial) ble_svc_serial_notify_buffer_is_empty(a->serial);
+        if(release) {
+            usb_hid_panic_release();
+            if(release_ack) reply(a,0x81,AKB_EVENT_RELEASE_ALL,0);
+        }
+        if(status) reply(a,0x80,flags,1);
+        if(have_cmd) {
+            uint8_t result=!usb || !connected ? 1 : paused ? 2 : apply(&cmd) ? 0 : 3;
+            if(result==3) {
+                usb_hid_panic_release();lock(a);a->paused=true;a->faults++;reset_input(a);unlock(a);
+            }
+            reply(a,0x81,cmd.event,result);
+            if(!result) {lock(a);a->hid_applied++;unlock(a);}
+            if(cmd.type==AkbHidCmdKeyDown || cmd.type==AkbHidCmdKeyUp) furi_delay_ms(10);
+        }
+        if(atomic_exchange(&a->toggle_light,false)) {
+            bool forced=!atomic_load(&a->backlight_forced);
+            atomic_store(&a->backlight_forced,forced);
+            notification_message(a->notifications,forced ? &sequence_display_backlight_enforce_on : &sequence_display_backlight_enforce_auto);
+        }
+        akb_screenshot_poll(a);
+        if((uint32_t)(now-last_draw)>=furi_ms_to_ticks(100)) {view_port_update(a->view_port);last_draw=now;}
+        furi_delay_ms(2);
     }
-
-    akb_stop_ble(app);
+    // Detach producers before destroying the queue; no unbounded drain on exit.
+    bt_set_status_changed_callback(a->bt,NULL,NULL);
+    if(a->profile) {
+        ble_svc_serial_set_callbacks(a->serial,0,NULL,NULL);
+        bt_disconnect(a->bt);
+        bt_profile_restore_default(a->bt);
+    }
     usb_hid_bridge_stop();
-    akb_free(app);
+    if(atomic_load(&a->backlight_forced)) notification_message(a->notifications,&sequence_display_backlight_enforce_auto);
+    akb_screenshot_free(a);
+    gui_remove_view_port(a->gui,a->view_port);
+    view_port_free(a->view_port);
+    furi_record_close(RECORD_NOTIFICATION);furi_record_close(RECORD_GUI);furi_record_close(RECORD_BT);
+    furi_message_queue_free(a->hid_queue);furi_mutex_free(a->mutex);free(a);
     return 0;
 }

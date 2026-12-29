@@ -21,3 +21,8 @@ tools/.cache/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local Python environment and caches
+.venv/
+__pycache__/
+*.pyc

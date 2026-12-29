@@ -1,86 +1,82 @@
 #include "usb_hid_bridge.h"
-
 #include <furi.h>
 #include <furi_hal_usb.h>
 #include <furi_hal_usb_hid.h>
+#include <string.h>
 
-static void* usb_mode_prev = NULL;
+static FuriHalUsbInterface* previous;
+static bool started;
+static FuriHalUsbHidConfig identity = {
+    .vid=0x046D, .pid=0xC529,
+    .manuf="Agent Remote Keyboard", .product="Agent Remote Keyboard",
+};
+static bool held[256];
+static uint8_t modifiers[256];
 
-static uint16_t akb_pack_button(uint8_t mods, uint8_t keycode) {
-    return ((uint16_t)mods << 8) | keycode;
+bool usb_hid_bridge_start(void) {
+    if(furi_hal_usb_is_locked()) return false;
+    previous = furi_hal_usb_get_config();
+    started = furi_hal_usb_set_config(&usb_hid, &identity);
+    memset(held, 0, sizeof(held));
+    memset(modifiers, 0, sizeof(modifiers));
+    return started;
 }
-
-void usb_hid_bridge_start(void) {
-    if(furi_hal_usb_is_locked()) {
-        return;
-    }
-    usb_mode_prev = furi_hal_usb_get_config();
-    furi_hal_usb_set_config(NULL, NULL);
-    furi_hal_usb_set_config(&usb_hid, NULL);
-}
-
-void usb_hid_bridge_stop(void) {
-    // Only release keys while the host is still there — after unplug,
-    // hid_send_report can sit on the IN semaphore until timeout.
-    if(furi_hal_hid_is_connected()) {
-        usb_hid_panic_release();
-    }
-    if(usb_mode_prev) {
-        furi_hal_usb_set_config(usb_mode_prev, NULL);
-        usb_mode_prev = NULL;
-    }
-}
-
-bool usb_hid_bridge_is_usb_connected(void) {
-    return furi_hal_hid_is_connected();
-}
-
 void usb_hid_panic_release(void) {
-    if(!furi_hal_hid_is_connected()) {
-        return;
-    }
+    // HAL clears its cached report even when USB is disconnected.
     furi_hal_hid_kb_release_all();
-    furi_hal_hid_mouse_release(HID_MOUSE_BTN_LEFT | HID_MOUSE_BTN_RIGHT | HID_MOUSE_BTN_WHEEL);
+    furi_hal_hid_mouse_release(7);
+    memset(held, 0, sizeof(held));
+    memset(modifiers, 0, sizeof(modifiers));
 }
-
-void usb_hid_key_down(uint8_t mods, uint8_t keycode) {
-    if(!furi_hal_hid_is_connected()) {
-        return;
+void usb_hid_bridge_stop(void) {
+    if(started) {
+        usb_hid_panic_release();
+        furi_hal_usb_set_config(previous, NULL);
     }
-    furi_hal_hid_kb_press(akb_pack_button(mods, keycode));
+    previous = NULL;
+    started = false;
 }
-
-void usb_hid_key_up(uint8_t mods, uint8_t keycode) {
-    if(!furi_hal_hid_is_connected()) {
-        return;
-    }
-    furi_hal_hid_kb_release(akb_pack_button(mods, keycode));
+bool usb_hid_bridge_is_usb_connected(void) {
+    return started && furi_hal_hid_is_connected();
 }
+static void normalize(uint8_t* mods, uint8_t* code) {
+    if(*code >= 0xE0 && *code <= 0xE7) {
+        *mods |= 1u << (*code - 0xE0);
 
-void usb_hid_mouse_move(int8_t dx, int8_t dy) {
-    if(!furi_hal_hid_is_connected()) {
-        return;
     }
-    furi_hal_hid_mouse_move(dx, dy);
 }
-
-void usb_hid_mouse_button_down(uint8_t button) {
-    if(!furi_hal_hid_is_connected()) {
-        return;
-    }
-    furi_hal_hid_mouse_press(button);
+bool usb_hid_key_down(uint8_t mods, uint8_t code) {
+    if(!usb_hid_bridge_is_usb_connected()) return false;
+    normalize(&mods, &code);
+    if(held[code]) return modifiers[code] == mods; // Avoid duplicate HID slots.
+    unsigned keys = 0;
+    for(unsigned i = 1; i < 256; ++i) keys += held[i] && i < 0xE0;
+    if(code && code < 0xE0 && keys >= 6) return false;
+    held[code] = true;
+    modifiers[code] = mods;
+    return furi_hal_hid_kb_press(((uint16_t)mods << 8) | (code >= 0xE0 ? 0 : code));
 }
-
-void usb_hid_mouse_button_up(uint8_t button) {
-    if(!furi_hal_hid_is_connected()) {
-        return;
-    }
-    furi_hal_hid_mouse_release(button);
+bool usb_hid_key_up(uint8_t mods, uint8_t code) {
+    if(!usb_hid_bridge_is_usb_connected()) return false;
+    normalize(&mods, &code);
+    if(!held[code]) return true;
+    mods = modifiers[code]; // Release the original modifiers, regardless of sender state.
+    held[code] = false;
+    modifiers[code] = 0;
+    uint8_t remaining = 0;
+    for(unsigned i = 0; i < 256; ++i) if(held[i]) remaining |= modifiers[i];
+    // Only remove modifier bits no longer used by another held key.
+    return furi_hal_hid_kb_release(((uint16_t)(mods & ~remaining) << 8) | (code >= 0xE0 ? 0 : code));
 }
-
-void usb_hid_mouse_scroll(int8_t delta) {
-    if(!furi_hal_hid_is_connected()) {
-        return;
-    }
-    furi_hal_hid_mouse_scroll(delta);
+bool usb_hid_mouse_move(int8_t dx, int8_t dy) {
+    return usb_hid_bridge_is_usb_connected() && furi_hal_hid_mouse_move(dx, dy);
+}
+bool usb_hid_mouse_button_down(uint8_t button) {
+    return usb_hid_bridge_is_usb_connected() && furi_hal_hid_mouse_press(button);
+}
+bool usb_hid_mouse_button_up(uint8_t button) {
+    return usb_hid_bridge_is_usb_connected() && furi_hal_hid_mouse_release(button);
+}
+bool usb_hid_mouse_scroll(int8_t delta) {
+    return usb_hid_bridge_is_usb_connected() && furi_hal_hid_mouse_scroll(delta);
 }

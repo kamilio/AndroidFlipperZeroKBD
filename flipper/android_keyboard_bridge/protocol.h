@@ -17,6 +17,8 @@
 #define AKB_EVENT_MOUSE_DOWN  0x11
 #define AKB_EVENT_MOUSE_UP    0x12
 #define AKB_EVENT_MOUSE_SCROLL 0x13
+#define AKB_EVENT_STATUS 0x70
+#define AKB_EVENT_RELEASE_ALL 0x7F
 
 typedef enum {
     AkbHidCmdKeyDown,
@@ -30,6 +32,7 @@ typedef enum {
 
 typedef struct {
     AkbHidCmdType type;
+    uint8_t event;
     uint8_t mods;
     uint8_t keycode;
     int8_t dx;
@@ -42,6 +45,10 @@ typedef struct {
     uint8_t buffer[256];
     size_t length;
     FuriMessageQueue* hid_queue;
+    bool overflow;
+    bool release_requested;
+    bool status_requested;
+    uint32_t invalid_frames;
 } AkbProtocolParser;
 
 void akb_protocol_init(AkbProtocolParser* parser, FuriMessageQueue* hid_queue);

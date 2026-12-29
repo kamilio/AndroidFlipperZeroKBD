@@ -1,3 +1,10 @@
+# Agent Remote Keyboard
+
+Mac desktop keyboard, CLI, and agent skill for a Flipper BLE-to-USB bridge.
+See [setup, controls, paste behavior, and review notes](docs/AGENT-REMOTE-KEYBOARD.md).
+
+Forked from andybeg/AndroidFlipperZeroKBD; the original Android client remains available below.
+
 # Android Keyboard → Flipper Zero → USB HID
 
 Bluetooth bridge / direct HID: a landscape Android app can send keyboard and mouse events either through Flipper Zero (BLE Serial → USB HID) or **directly to a PC over Bluetooth HID** (no Flipper).

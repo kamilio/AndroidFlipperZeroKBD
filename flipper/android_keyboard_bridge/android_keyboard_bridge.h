@@ -1,10 +1,12 @@
 #pragma once
 
 #include <furi.h>
+#include <stdatomic.h>
 #include <gui/gui.h>
 #include <bt/bt_service/bt.h>
 #include <furi_ble/profile_interface.h>
 #include <input/input.h>
+#include <services/serial_service.h>
 #include <notification/notification_messages.h>
 
 #include "protocol.h"
@@ -17,30 +19,23 @@
 typedef struct {
     Bt* bt;
     FuriHalBleProfileBase* profile;
+    BleServiceSerial* serial;
     Gui* gui;
     ViewPort* view_port;
     NotificationApp* notifications;
-
-    FuriPubSub* input_events;
-    FuriPubSubSubscription* input_subscription;
 
     FuriMutex* mutex;
     FuriMessageQueue* hid_queue;
 
     AkbProtocolParser parser;
 
-    bool ble_active;
-    bool ble_phone_connected;
-    /** Set from BLE RX callback; cleared on main loop — must be volatile. */
-    volatile bool ble_need_buffer_notify;
-    volatile bool exit_requested;
-    volatile bool backlight_forced;
-    /** Set from BT status callback; decremented on main loop. */
-    volatile uint8_t reclaim_ticks;
-    /** Polled on main loop; read under mutex in draw callback. */
-    volatile bool usb_connected;
-    uint32_t frames_received;
-    uint32_t hid_applied;
+    bool ble_active, ble_phone_connected, usb_connected;
+    bool paused, release_pending, ble_need_buffer_notify;
+    bool status_pending, release_ack_pending;
+    atomic_bool exit_requested;
+    atomic_bool backlight_forced;
+    atomic_bool toggle_light;
+    uint32_t frames_received, hid_applied, faults;
     char status_line[48];
 
 #ifdef AKB_SCREENSHOT

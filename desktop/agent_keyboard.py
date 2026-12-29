@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Agent Remote Keyboard: a paired BLE controller for the Flipper USB bridge."""
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+from pathlib import Path
+import secrets
+import time
+import subprocess
+import sys
+import webbrowser
+
+SERVICE = '8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000'
+WRITE = '19ed82ae-ed21-4c9d-4145-228e62fe0000'
+NOTIFY = '19ed82ae-ed21-4c9d-4145-228e61fe0000'
+CONFIG = Path.home() / '.config/agent-remote-keyboard/device.json'
+_local_usb_cache = (0, False)
+
+def local_usb_target():
+    global _local_usb_cache
+    if sys.platform != 'darwin': return False
+    if time.monotonic() - _local_usb_cache[0] > 2:
+        try:
+            result = subprocess.run(['ioreg','-r','-c','IOUSBHostDevice','-l'],capture_output=True,timeout=2)
+            _local_usb_cache = (time.monotonic(), b'Agent Remote Keyboard' in result.stdout)
+        except (OSError, subprocess.TimeoutExpired): pass
+    return _local_usb_cache[1]
+KEYS = {**{chr(97+i): 4+i for i in range(26)}, **{str((i+1)%10): 0x1e+i for i in range(10)},
+        'enter': 0x28, 'escape': 0x29, 'backspace': 0x2a, 'tab': 0x2b, 'space': 0x2c,
+        'minus': 0x2d, 'equal': 0x2e, 'leftbracket': 0x2f, 'rightbracket': 0x30,
+        'backslash': 0x31, 'semicolon': 0x33, 'quote': 0x34, 'backquote': 0x35,
+        'comma': 0x36, 'period': 0x37, 'slash': 0x38, 'capslock': 0x39,
+        **{'f'+str(i+1): 0x3a+i for i in range(12)}, 'insert': 0x49, 'home': 0x4a,
+        'pageup': 0x4b, 'delete': 0x4c, 'end': 0x4d, 'pagedown': 0x4e,
+        'right': 0x4f, 'left': 0x50, 'down': 0x51, 'up': 0x52}
+MODS = {'ctrl': 1, 'shift': 2, 'alt': 4, 'option': 4, 'cmd': 8, 'meta': 8, 'win': 8}
+PLAIN = "-=[]\\;'`,./"
+SHIFTED = '_+{}|:"~<>?'
+PUNCT = dict(zip(PLAIN, [0x2d,0x2e,0x2f,0x30,0x31,0x33,0x34,0x35,0x36,0x37,0x38]))
+
+class KeyboardError(Exception):
+    pass
+
+def text_keys(text, allow_newlines=False):
+    if len(text) > 8192:
+        raise KeyboardError('Paste is limited to 8192 characters per send.')
+    result = []
+    for char in text:
+        mods = 0
+        if char in '\r\n\t':
+            if not allow_newlines:
+                raise KeyboardError('Paste contains Enter or Tab. Enable multiline explicitly; nothing was typed.')
+            key = 0x2b if char == '\t' else 0x28
+        elif char == ' ': key = 0x2c
+        elif 'a' <= char <= 'z': key = KEYS[char]
+        elif 'A' <= char <= 'Z': key, mods = KEYS[char.lower()], 2
+        elif char in '0123456789': key = KEYS[char]
+        elif char in '!@#$%^&*()': key, mods = KEYS['1234567890'['!@#$%^&*()'.index(char)]], 2
+        elif char in PUNCT: key = PUNCT[char]
+        elif char in SHIFTED: key, mods = PUNCT[PLAIN[SHIFTED.index(char)]], 2
+        else:
+            raise KeyboardError('Text contains characters outside the US keyboard layout; nothing was typed.')
+        result.append((mods, key))
+    return result
+
+def chord(value):
+    parts = value.lower().split('+')
+    mods = 0
+    for part in parts[:-1]:
+        if part not in MODS: raise KeyboardError('Unknown modifier: '+part)
+        mods |= MODS[part]
+    if parts[-1] not in KEYS: raise KeyboardError('Unknown key name. Use names such as enter, a, space, or cmd+c.')
+    return mods, KEYS[parts[-1]]
+
+def saved_device():
+    try: return json.loads(CONFIG.read_text())['device']
+    except (OSError, ValueError, KeyError): return None
+
+def save_device(address):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    temporary = CONFIG.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'device': address})+'\n')
+    temporary.chmod(0o600)
+    temporary.replace(CONFIG)
+
+async def scan(timeout=6):
+    from bleak import BleakScanner
+    devices = await BleakScanner.discover(timeout=timeout, return_adv=True)
+    return [{'device': d.address, 'name': a.local_name or d.name or 'Flipper', 'rssi': a.rssi}
+            for d, a in devices.values()
+            if SERVICE in [x.lower() for x in a.service_uuids] or
+            any(x.lower().startswith(('00003080-','00003081-','00003082-')) for x in a.service_uuids) or
+            'flipper' in (d.name or a.local_name or '').lower()]
+
+class Remote:
+    def __init__(self):
+        self.client = None
+        self.replies = asyncio.Queue(maxsize=128)
+        self.lock = asyncio.Lock()
+        self.address = None
+        self.stopping = False
+
+    def notification(self, _, data):
+        # Firmware responses are complete six-byte GATT values, never RPC data.
+        if len(data) == 6 and data[:3] == b'\xfbK\x03' and data[3] in (0x80, 0x81):
+            if self.replies.full(): self.replies.get_nowait()
+            self.replies.put_nowait(bytes(data))
+
+    async def connect(self, address=None):
+        from bleak import BleakClient
+        await self.close()
+        address = address or saved_device()
+        if not address:
+            devices = await scan()
+            if len(devices) != 1:
+                raise KeyboardError('Choose a Flipper using scan, then --device ID pair.')
+            address = devices[0]['device']
+        self.client = BleakClient(address, timeout=20)
+        stage = 'connecting'
+        try:
+            await self.client.connect()
+            stage = 'subscribing'
+            await self.client.start_notify(NOTIFY, self.notification)
+            self.address = address
+            # An authenticated read reliably triggers macOS's PIN prompt;
+            # write-without-response can otherwise fail silently before bonding.
+            stage = 'pairing'
+            await asyncio.wait_for(self.client.read_gatt_char(WRITE), 90)
+            stage = 'checking the bridge'
+            # Reading/writing the encrypted Serial characteristic invokes macOS
+            # bonding when needed. Do not call Bleak.pair(), unsupported on Mac.
+            for attempt in range(3):
+                try: return await self.status()
+                except KeyboardError:
+                    if attempt == 2: raise
+                    await asyncio.sleep(0.5)
+        except asyncio.TimeoutError:
+            await self.close()
+            raise KeyboardError(
+                'Bluetooth timed out while '+stage+'. Keep the Flipper nearby with the keyboard app open. '
+                'Disconnect other controllers (including the Mac app before using the CLI), then reconnect.') from None
+        except Exception:
+            await self.close()
+            raise
+
+    async def exchange(self, event, a=0, b=0):
+        if not self.client or not self.client.is_connected:
+            raise KeyboardError('Disconnected. Open Agent Remote Keyboard on the Flipper and connect again.')
+        while not self.replies.empty(): self.replies.get_nowait()
+        frame = bytes((0xfb,0x4b,3,event,a,b))
+        try:
+            await self.client.write_gatt_char(WRITE, frame, response=True)
+            async def wait_reply():
+                while True:
+                    packet = await self.replies.get()
+                    if event == 0x70 and packet[3] == 0x80: return packet
+                    if packet[3] == 0x81 and packet[4] == event: return packet
+            packet = await asyncio.wait_for(wait_reply(), 3)
+        except asyncio.TimeoutError:
+            raise KeyboardError('No bridge acknowledgement. Open the forked Agent Remote Keyboard app; input was not retried.') from None
+        if packet[3] == 0x81 and packet[5]:
+            errors = {1: 'USB target or Bluetooth is disconnected.', 2: 'Paused. Press OK on the Flipper to resume.',
+                      3: 'USB rejected input. Keys released; press OK on Flipper to resume.'}
+            raise KeyboardError(errors.get(packet[5], 'Bridge rejected input.'))
+        return packet
+
+    async def status(self):
+        async with self.lock:
+            packet = await self.exchange(0x70)
+        if packet[5] != 1: raise KeyboardError('Unsupported bridge protocol version.')
+        flags = packet[4]
+        return {'connected': True, 'device': self.address, 'usb': bool(flags & 1), 'local_usb':local_usb_target(),
+                'bluetooth': bool(flags & 2), 'paused': bool(flags & 4), 'fault': bool(flags & 8)}
+
+    async def ensure_ready(self):
+        state = await self.status()
+        if not state['usb']: raise KeyboardError('Connect the Flipper USB cable to the target computer.')
+        if state['paused'] or state['fault']: raise KeyboardError('Press OK on the Flipper to resume input.')
+        return state
+
+    async def release(self):
+        self.stopping = True
+        async with self.lock:
+            await self.exchange(0x7f)
+
+    async def key(self, mods, key, down):
+        if not (0 <= mods <= 255 and (key == 0 or 4 <= key <= 0xe7)):
+            raise KeyboardError('Invalid keyboard event.')
+        async with self.lock:
+            await self.exchange(1 if down else 2, mods, key)
+
+    async def tap(self, mods, key):
+        try:
+            await self.key(mods,key,True)
+            await asyncio.sleep(0.025)
+        finally:
+            await self.key(mods,key,False)
+
+    async def type_text(self, text, allow_newlines=False):
+        keys = text_keys(text.replace('\r\n','\n'), allow_newlines)
+        text = None
+        await self.ensure_ready()
+        self.stopping = False
+        try:
+            for mods, key in keys:
+                if self.stopping: raise KeyboardError('Typing stopped. Sent text was not retried.')
+                await self.tap(mods,key)
+        finally:
+            keys.clear()
+            await self.release()
+
+    async def close(self):
+        client, self.client = self.client, None
+        if client:
+            with contextlib.suppress(Exception): await client.disconnect()
+        self.address = None
+
+async def serve(remote, port, open_browser):
+    from aiohttp import web
+    token = secrets.token_urlsafe(32)
+    page = Path(__file__).with_name('index.html').read_text().replace('__TOKEN__',token)
+    busy = False
+    @web.middleware
+    async def guard(request, handler):
+        # Bound to loopback, strict host and Origin, plus a per-run bearer token.
+        if request.host != '127.0.0.1:'+str(port): raise web.HTTPForbidden()
+        if request.method == 'POST':
+            if request.headers.get('Origin') != 'http://127.0.0.1:'+str(port): raise web.HTTPForbidden()
+            if not secrets.compare_digest(request.headers.get('X-Agent-Token',''),token): raise web.HTTPForbidden()
+        response = await handler(request)
+        response.headers['Cache-Control'] = 'no-store'
+        response.headers['X-Frame-Options'] = 'DENY'
+        response.headers['Referrer-Policy'] = 'no-referrer'
+        response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+        return response
+    async def index(request): return web.Response(text=page,content_type='text/html')
+    async def api(request):
+        nonlocal busy
+        data = await request.json()
+        action = data.get('action')
+        if busy and action != 'release': return web.json_response({'error':'Typing in progress. Use Stop to interrupt.'},status=409)
+        try:
+            if action == 'scan': result = await scan()
+            elif action == 'connect':
+                result = await remote.connect(data.get('device'))
+                save_device(remote.address)
+            elif action == 'status': result = await remote.status()
+            elif action == 'disconnect':
+                try: await remote.release()
+                finally: await remote.close()
+                result={'connected':False}
+            elif action == 'release': await remote.release();result={'ok':True}
+            elif action == 'key': await remote.key(int(data['mods']),int(data['key']),bool(data['down']));result={'ok':True}
+            elif action == 'tap':
+                mods,key=chord(data['chord']);await remote.tap(mods,key);result={'ok':True}
+            elif action == 'text':
+                busy=True
+                try: await remote.type_text(data.pop('text',''),bool(data.get('multiline')))
+                finally: busy=False
+                result={'ok':True}
+            else: raise KeyboardError('Unknown action.')
+            return web.json_response(result)
+        except (KeyboardError, ValueError, KeyError) as e:
+            if action in ('key', 'tap', 'text'):
+                with contextlib.suppress(Exception): await remote.release()
+            return web.json_response({'error':str(e)},status=400)
+        except Exception:
+            # Transport exception details can contain payload bytes. Never log them.
+            with contextlib.suppress(Exception): await remote.release()
+            return web.json_response({'error':'Bluetooth operation failed. Check permissions, pairing, and the Flipper app.'},status=503)
+        finally: data.clear()
+    app=web.Application(middlewares=[guard],client_max_size=65536)
+    app.router.add_get('/',index);app.router.add_post('/api',api)
+    runner=web.AppRunner(app,access_log=None);await runner.setup()
+    site=web.TCPSite(runner,'127.0.0.1',port);await site.start()
+    print('Agent Remote Keyboard: http://127.0.0.1:'+str(port),flush=True)
+    if open_browser: webbrowser.open('http://127.0.0.1:'+str(port))
+    try: await asyncio.Event().wait()
+    finally:
+        with contextlib.suppress(Exception): await remote.release()
+        await remote.close();await runner.cleanup()
+
+async def run(args):
+    remote=Remote()
+    if args.command == 'app': return await serve(remote,args.port,not args.no_open)
+    if args.command == 'scan': print(json.dumps(await scan(args.timeout),indent=2));return
+    if args.command == 'doctor':
+        print(json.dumps({'python':sys.version.split()[0], 'saved_device':saved_device(),
+            'pairing':'macOS prompts when accessing encrypted BLE. Open the bridge on Flipper first.',
+            'layout':'USB target must use US keyboard layout for text/password paste.'},indent=2));return
+    text = None
+    if args.command == 'paste':
+        text=subprocess.run(['pbpaste'],check=True,capture_output=True,text=True).stdout
+    elif args.command == 'type': text=args.text if args.text is not None else sys.stdin.read(8193)
+    if text is not None:
+        text_keys(text.replace('\r\n','\n'),args.allow_newlines) # Validate before connecting or typing.
+        if args.dry_run: print(json.dumps({'characters':len(text),'valid':True}));return
+    try:
+        state=await remote.connect(args.device)
+        if args.command == 'pair': save_device(remote.address);print(json.dumps(state,indent=2))
+        elif args.command == 'status': print(json.dumps(state,indent=2))
+        elif args.command == 'release': await remote.release();print('Keys released.')
+        elif args.command == 'key':
+            await remote.ensure_ready();await remote.tap(*chord(args.chord));await remote.release();print('Key acknowledged.')
+        else:
+            await remote.type_text(text,args.allow_newlines);print('Text acknowledged by USB bridge.')
+    finally:
+        text=None
+        with contextlib.suppress(Exception): await remote.release()
+        await remote.close()
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--device',help='BLE address or macOS device UUID; defaults to paired device')
+    sub=parser.add_subparsers(dest='command',required=True)
+    p=sub.add_parser('scan',help='Find nearby Flippers');p.add_argument('--timeout',type=float,default=6)
+    for name in ['pair','status','release','doctor']: sub.add_parser(name)
+    p=sub.add_parser('key',help='Tap a key or chord, e.g. cmd+c');p.add_argument('chord')
+    for name in ['type','paste']:
+        p=sub.add_parser(name,help='Type stdin/text' if name=='type' else 'Type the Mac clipboard without logging it')
+        if name=='type':p.add_argument('--text',help='Non-secret text; use stdin or paste for passwords')
+        p.add_argument('--allow-newlines',action='store_true');p.add_argument('--dry-run',action='store_true')
+    p=sub.add_parser('app',help='Open the desktop keyboard');p.add_argument('--port',type=int,default=8767);p.add_argument('--no-open',action='store_true')
+    args=parser.parse_args()
+    try: asyncio.run(run(args))
+    except KeyboardInterrupt: pass
+    except KeyboardError as e: parser.exit(1,'Error: '+str(e)+'\n')
+    except Exception: parser.exit(1,'Bluetooth/setup failed. Check macOS Bluetooth permission and pairing, then open Agent Remote Keyboard on Flipper.\n')
+if __name__ == '__main__':main()
