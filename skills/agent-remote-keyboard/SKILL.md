@@ -40,11 +40,16 @@ commands or sending credentials to a new destination.
   On a timeout, do not automatically retry text: part may already be typed.
   Release keys, inspect the target if possible, then recover within the task scope.
 - `open -a "$HOME/Applications/Agent Remote Keyboard.app"` opens the native UI;
-  `agent-remote-keyboard app` opens the local browser UI. Physical capture has an
-  explicit focus mode; Esc/window blur releases input. It is disabled when the
+  `agent-remote-keyboard app` opens the native app too; `app --browser` opens the
+  optional legacy browser controller. The native app reconnects automatically.
+  Click its capture area to begin. Cmd+V types the Mac clipboard directly; Cmd+C
+  sends Copy to the target (Control by default, configurable for Mac targets).
+  Preferences configures local shortcuts; Cmd+Tab stays on the Mac by default.
+  App switching releases keys and suspends capture; returning resumes by default.
+  Escape explicitly pauses capture or stops a paste. It is disabled when the
   bridge USB target is this same Mac, preventing a keyboard feedback loop.
 
-The masked paste field clears after sending. The local app stores no password
-history and uses a nonpersistent WebKit store. Copy on the target affects its own
+The native app never displays clipboard contents and stores no password history.
+Only keyboard preferences and the paired device ID persist. Copy on the target affects its own
 clipboard; HID cannot read that clipboard back to this Mac. Acknowledgements mean
 USB report acceptance, not that a particular application or field received it.

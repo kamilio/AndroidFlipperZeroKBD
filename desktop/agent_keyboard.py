@@ -16,6 +16,36 @@ SERVICE = '8fe5b3d5-2e7f-4a98-2a48-7acc60fe0000'
 WRITE = '19ed82ae-ed21-4c9d-4145-228e62fe0000'
 NOTIFY = '19ed82ae-ed21-4c9d-4145-228e61fe0000'
 CONFIG = Path.home() / '.config/agent-remote-keyboard/device.json'
+PREFERENCES = CONFIG.with_name('preferences.json')
+DEFAULT_PREFERENCES = {'local_shortcuts':['cmd+tab','cmd+shift+tab','cmd+space','cmd+q'],
+                       'resume_on_focus':True,'target_modifier':'ctrl','allow_newlines':False}
+
+def preferences(value=None):
+    if value is None:
+        try: value=json.loads(PREFERENCES.read_text())
+        except (OSError,ValueError): value={}
+        return {**DEFAULT_PREFERENCES,**value}
+    if not isinstance(value,dict): raise KeyboardError('Invalid preferences.')
+    shortcuts=value.get('local_shortcuts',DEFAULT_PREFERENCES['local_shortcuts'])
+    if not isinstance(shortcuts,list) or len(shortcuts)>32: raise KeyboardError('Use at most 32 local shortcuts.')
+    normalized=[]
+    for item in shortcuts:
+        if not isinstance(item,str): raise KeyboardError('Invalid local shortcut.')
+        item=item.lower().replace(' ','')
+        mods,_=chord(item)
+        names=[name for name,bit in [('cmd',8),('ctrl',1),('alt',4),('shift',2)] if mods & bit]
+        normalized.append('+'.join(names+[item.split('+')[-1]]))
+    shortcuts=list(dict.fromkeys(normalized))
+    modifier=value.get('target_modifier','ctrl')
+    if modifier not in ('ctrl','cmd'): raise KeyboardError('Choose Control or Command for target shortcuts.')
+    result={'local_shortcuts':shortcuts,'target_modifier':modifier,
+            'resume_on_focus':bool(value.get('resume_on_focus',True)),
+            'allow_newlines':bool(value.get('allow_newlines',False))}
+    PREFERENCES.parent.mkdir(parents=True,exist_ok=True)
+    temporary=PREFERENCES.with_suffix('.tmp');temporary.write_text(json.dumps(result)+'\n')
+    temporary.chmod(0o600);temporary.replace(PREFERENCES)
+    return result
+
 _local_usb_cache = (float('-inf'), True)
 
 def local_usb_target():
@@ -277,7 +307,11 @@ async def serve(remote, port, open_browser):
         action = data.get('action')
         if busy and action != 'release': return web.json_response({'error':'Typing in progress. Use Stop to interrupt.'},status=409)
         try:
-            if action == 'scan': result = await scan()
+            if action == 'preferences': result=preferences(data.get('value'))
+            elif action == 'session':
+                result={'device':saved_device(),'preferences':preferences(),'connected':False}
+                if remote.client and remote.client.is_connected: result.update(await remote.status())
+            elif action == 'scan': result = await scan()
             elif action == 'connect':
                 result = await remote.connect(data.get('device'))
                 save_device(remote.address)
@@ -319,7 +353,12 @@ async def serve(remote, port, open_browser):
 
 async def run(args):
     remote=Remote()
-    if args.command == 'app': return await serve(remote,args.port,not args.no_open)
+    if args.command == 'app':
+        native=Path.home()/'Applications/Agent Remote Keyboard.app'
+        if sys.platform == 'darwin' and native.exists() and not args.no_open and not args.browser:
+            subprocess.run(['open','-a',str(native)],check=True)
+            return
+        return await serve(remote,args.port,not args.no_open)
     if args.command == 'scan': print(json.dumps(await scan(args.timeout),indent=2));return
     if args.command == 'doctor':
         print(json.dumps({'python':sys.version.split()[0], 'saved_device':saved_device(),
@@ -357,7 +396,7 @@ def main():
         p=sub.add_parser(name,help='Type stdin/text' if name=='type' else 'Type the Mac clipboard without logging it')
         if name=='type':p.add_argument('--text',help='Non-secret text; use stdin or paste for passwords')
         p.add_argument('--allow-newlines',action='store_true');p.add_argument('--dry-run',action='store_true')
-    p=sub.add_parser('app',help='Open the desktop keyboard');p.add_argument('--port',type=int,default=8767);p.add_argument('--no-open',action='store_true')
+    p=sub.add_parser('app',help='Open the desktop keyboard');p.add_argument('--port',type=int,default=8767);p.add_argument('--no-open',action='store_true');p.add_argument('--browser',action='store_true',help='Use the optional browser controller instead of the native Mac app')
     args=parser.parse_args()
     try: asyncio.run(run(args))
     except KeyboardInterrupt: pass

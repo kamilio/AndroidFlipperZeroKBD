@@ -13,10 +13,10 @@ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--install',action
 app=root/'dist/Agent Remote Keyboard.app';contents=app/'Contents';macos=contents/'MacOS'
 macos.mkdir(parents=True,exist_ok=True)
 cache=root/'dist/module-cache';cache.mkdir(exist_ok=True)
-subprocess.run(['swiftc','-module-cache-path',str(cache),str(root/'desktop/Launcher.swift'),'-o',str(macos/'AgentRemoteKeyboard'),'-framework','Cocoa','-framework','WebKit'],check=True)
+subprocess.run(['swiftc','-module-cache-path',str(cache),str(root/'desktop/Launcher.swift'),'-o',str(macos/'AgentRemoteKeyboard'),'-framework','Cocoa'],check=True)
 info={'CFBundleExecutable':'AgentRemoteKeyboard','CFBundleIdentifier':'com.kamilio.agent-remote-keyboard',
       'CFBundleName':'Agent Remote Keyboard','CFBundleDisplayName':'Agent Remote Keyboard','CFBundlePackageType':'APPL',
-      'CFBundleShortVersionString':'0.6.0','CFBundleVersion':'1','LSMinimumSystemVersion':'12.0',
+      'CFBundleShortVersionString':'0.7.0','CFBundleVersion':'2','LSMinimumSystemVersion':'12.0',
       'NSBluetoothAlwaysUsageDescription':'Connect to your Flipper keyboard bridge over Bluetooth.',
       'NSAppTransportSecurity':{'NSAllowsLocalNetworking':True},'AgentRepository':str(root)}
 (contents/'Info.plist').write_bytes(plistlib.dumps(info))

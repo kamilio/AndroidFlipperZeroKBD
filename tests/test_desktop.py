@@ -4,6 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
+import tempfile
 spec=importlib.util.spec_from_file_location('keyboard',Path(__file__).parents[1]/'desktop/agent_keyboard.py')
 k=importlib.util.module_from_spec(spec);spec.loader.exec_module(k)
 class Layout(unittest.TestCase):
@@ -16,6 +17,16 @@ class Layout(unittest.TestCase):
     def test_chord(self):
         self.assertEqual(k.chord('cmd+shift+v'),(10,25))
         with self.assertRaises(k.KeyboardError): k.chord('meta+unknown')
+class Preferences(unittest.TestCase):
+    def test_shortcuts_normalize_and_persist(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(k,'PREFERENCES',Path(folder)/'preferences.json'):
+            saved=k.preferences({'local_shortcuts':['Shift+Cmd+Tab','cmd+tab'],'target_modifier':'cmd'})
+            self.assertEqual(saved['local_shortcuts'],['cmd+shift+tab','cmd+tab'])
+            self.assertEqual(k.preferences(),saved)
+            self.assertNotIn('text',saved)
+    def test_reject_invalid_preferences(self):
+        for value in [{'local_shortcuts':['cmd+oops']},{'local_shortcuts':'cmd+tab'},{'target_modifier':'invalid'}]:
+            with self.assertRaises(k.KeyboardError):k.preferences(value)
 class USBDetection(unittest.TestCase):
     def test_first_probe_before_two_seconds(self):
         with patch.object(k.sys,'platform','darwin'), patch.object(k.time,'monotonic',return_value=0.1), \

@@ -13,8 +13,8 @@ python3 desktop/build_macos.py --install
 open -a "$HOME/Applications/Agent Remote Keyboard.app"
 ```
 
-The native window uses a local Python service on `127.0.0.1:8767` and a nonpersistent
-WebKit store. Keep this checkout and its `.venv` in place. The installer places the
+The native AppKit window uses a local Python service on `127.0.0.1:8767`.
+It uses native controls, menus, keyboard events, and clipboard access. Keep this checkout and its `.venv` in place. The installer places the
 app in `~/Applications`, the CLI in `~/.local/bin`, and the skill in
 `~/.codex/skills/agent-remote-keyboard`. Re-run it after moving the checkout.
 
@@ -30,20 +30,29 @@ No firmware flash is necessary. Tested build target: Momentum API 87.1.
    restored on exit. USB stays **Agent Remote Keyboard**. macOS may cache the
    old Bluetooth name; the CLI prefers the current advertisement name.
 2. Connect the Flipper USB cable to the target computer.
-3. Use Find Flipper / Connect in the Mac app. Accept any macOS/Flipper pairing
-   confirmation. The BLE name can be just `Onge0ri`; the scanner also recognizes
+3. The Mac app reconnects to the saved Flipper automatically. For the first pairing,
+   use Devices → Scan nearby → Connect. Accept any macOS/Flipper pairing confirmation. The BLE name can be just `Onge0ri`; the scanner also recognizes
    Flipper's short advertising service IDs, not just the full GATT UUID.
-4. Use explicit physical capture, on-screen keys, or the masked paste field.
+4. Click the capture area to type. **⌘V pastes the Mac clipboard directly**; there is
+   no separate paste field in the native app. **⌘C copies on the target**, mapping
+   to Ctrl+C for TV/Windows/Linux by default. Preferences switches that to Command
+   for Mac targets, and configures the other editing shortcuts (⌘X/⌘A/⌘Z/⌘Y).
+5. **⌘Tab stays on the Mac by default.** Preferences stores a comma-separated list
+   of local shortcuts (default: Cmd+Tab, Cmd+Shift+Tab, Cmd+Space, Cmd+Q). macOS may
+   reserve system shortcuts even when removed; on-screen chords can always send them.
+6. Switching apps releases all held keys and suspends capture. Returning resumes it
+   by default; Preferences can disable this. Escape explicitly pauses capture and
+   stops an active paste. Show keyboard reveals the on-screen keyboard.
 
 Physical capture disables itself when the USB bridge is connected to this same
 Mac, preventing a feedback loop. Move the USB cable to the target computer to use
 it. Escape, focus loss, Stop, and disconnect release held keys. Mac system shortcuts
 may be intercepted by macOS; use on-screen modifiers to send those chords.
 
-The paste field clears when sent; unsupported characters reject the entire text
+Clipboard contents are never displayed or saved by the native app; unsupported characters reject the entire text
 before typing. Target layout must be **US**, with Caps Lock off, for text/password paste. Enter/Tab need
 explicit multiline enablement; no Enter is appended. Clipboard text remains in
-memory only, with no history, payload logging, or persistent browser storage.
+memory only, with no history or payload logging. Only keyboard preferences and the paired device ID are saved.
 Copy on the target updates its own clipboard: USB HID cannot read it back to Mac.
 
 ## CLI
@@ -58,7 +67,8 @@ agent-remote-keyboard paste             # type local clipboard; never prints it
 agent-remote-keyboard type              # stdin; suitable for secret-provider pipes
 agent-remote-keyboard release
 agent-remote-keyboard doctor
-agent-remote-keyboard app               # browser UI alternative
+agent-remote-keyboard app               # opens the native Mac app
+agent-remote-keyboard app --browser     # optional legacy browser controller
 ```
 
 Use `~/.local/bin/agent-remote-keyboard` if that directory is not on PATH. The device
@@ -131,3 +141,17 @@ Compile that window first with:
 ```sh
 swiftc -module-cache-path dist/module-cache tests/HidTarget.swift -o dist/HidTarget -framework Cocoa
 ```
+
+Native UX validation (0.7.0):
+
+```sh
+python3 desktop/build_macos.py
+'dist/Agent Remote Keyboard.app/Contents/MacOS/AgentRemoteKeyboard' --ui-test --self-test
+```
+
+This mode uses a simulated bridge and a fixed mock clipboard string. It does not
+access Bluetooth, send USB input, or read the real clipboard. It tests native
+Command key equivalents, local Cmd+Tab exclusion, direct paste, Escape during
+paste, app-switch suspension/resume, explicit pause, missing USB, same-Mac capture
+blocking, and preference changes. `--snapshot /path/to/image.png` saves the test
+window without requiring screen-recording permission.
