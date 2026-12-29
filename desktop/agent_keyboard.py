@@ -98,14 +98,36 @@ def save_device(address):
     temporary.chmod(0o600)
     temporary.replace(CONFIG)
 
-async def scan(timeout=6):
+def connection_device(address):
+    # CoreBluetooth can reconnect a known UUID without rediscovering advertisements.
+    # Bleak 0.22's string-address path always scans first, which can miss a bonded
+    # Flipper in low-power advertising. Keep the backend isolated and version pinned.
+    if sys.platform != 'darwin': return address
+    from Foundation import NSUUID
+    from bleak.backends.device import BLEDevice
+    from bleak.backends.corebluetooth.CentralManagerDelegate import CentralManagerDelegate
+    identifier = NSUUID.alloc().initWithUUIDString_(address)
+    if identifier is None: return address
+    manager = CentralManagerDelegate.alloc().init()
+    peripherals = manager.central_manager.retrievePeripheralsWithIdentifiers_([identifier])
+    if not peripherals: return address
+    peripheral = peripherals[0]
+    return BLEDevice(address,peripheral.name(),(peripheral,manager),0)
+
+async def scan(timeout=10):
     from bleak import BleakScanner
     devices = await BleakScanner.discover(timeout=timeout, return_adv=True)
-    return [{'device': d.address, 'name': a.local_name or d.name or 'Flipper', 'rssi': a.rssi}
+    found = [{'device': d.address, 'name': a.local_name or d.name or 'Flipper', 'rssi': a.rssi}
             for d, a in devices.values()
             if SERVICE in [x.lower() for x in a.service_uuids] or
             any(x.lower().startswith(('00003080-','00003081-','00003082-')) for x in a.service_uuids) or
-            'flipper' in (d.name or a.local_name or '').lower()]
+            d.address == saved_device() or
+            any(marker in ((a.local_name or '')+' '+(d.name or '')).lower()
+                for marker in ('flipper', '-agent-kb'))]
+    saved = saved_device()
+    if saved and not any(d['device'] == saved for d in found):
+        found.append({'device':saved,'name':'Saved Flipper (not seen in scan)','rssi':None})
+    return found
 
 class Remote:
     def __init__(self):
@@ -130,7 +152,7 @@ class Remote:
             if len(devices) != 1:
                 raise KeyboardError('Choose a Flipper using scan, then --device ID pair.')
             address = devices[0]['device']
-        self.client = BleakClient(address, timeout=20)
+        self.client = BleakClient(connection_device(address), timeout=30)
         stage = 'connecting'
         try:
             await self.client.connect()
@@ -328,7 +350,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device',help='BLE address or macOS device UUID; defaults to paired device')
     sub=parser.add_subparsers(dest='command',required=True)
-    p=sub.add_parser('scan',help='Find nearby Flippers');p.add_argument('--timeout',type=float,default=6)
+    p=sub.add_parser('scan',help='Find nearby Flippers');p.add_argument('--timeout',type=float,default=10)
     for name in ['pair','status','release','doctor']: sub.add_parser(name)
     p=sub.add_parser('key',help='Tap a key or chord, e.g. cmd+c');p.add_argument('chord')
     for name in ['type','paste']:

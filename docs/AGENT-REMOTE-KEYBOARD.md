@@ -65,6 +65,10 @@ Use `~/.local/bin/agent-remote-keyboard` if that directory is not on PATH. The d
 ID is saved at `~/.config/agent-remote-keyboard/device.json`; it contains no passwords.
 Disconnect the Mac app before using the standalone CLI: BLE accepts one controller
 at a time. On macOS, encrypted characteristic access triggers OS bonding automatically.
+Reconnects use the saved CoreBluetooth peripheral directly instead of requiring a
+fresh scan. Scans recognize the custom suffix and retain a saved-device option
+marked “not seen in scan” when no advertisement arrived. This is a saved identity,
+not a claim that the device is currently nearby.
 The controller checks the fork's status handshake before typing. Commands are
 acknowledged and never automatically replayed after a timeout: part may have arrived.
 The acknowledgement confirms USB report acceptance, not the destination text field.
